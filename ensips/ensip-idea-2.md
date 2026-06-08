@@ -1,11 +1,11 @@
 ---
 title: Agent Permission Declarations
 description: A text record by which an AI agent declares the permissions a user should grant for it to act on their behalf, independent of any specific permission system
-contributors: justghadi.eth
+contributors: justghadi.eth, leofranklin.eth
 ensip:
   created: '2026-06-04'
   status: draft
-requires: 5, 26
+requires: 5, 9, 11, 26
 ---
 
 ## Abstract
@@ -77,7 +77,7 @@ Each entry in `permissions` has the following envelope:
 - `required` (boolean, REQUIRED): `true` if the agent cannot operate without this permission; `false` if it is optional and merely enhances capability. This is a **UX hint only**: it MUST NOT cause any permission to be granted automatically. The user always approves the actual grant.
 - `data` (object, REQUIRED): the type-specific request. Values in `data` are the concrete limits the agent is requesting, not suggestions; the wallet MAY allow the user to adjust them at grant time.
 - `rules` (array, OPTIONAL): zero or more constraints that further restrict the permission. Multiple rules are combined with logical AND.
-- `chainId` (string, OPTIONAL): a [CAIP-2](https://chainagnostic.org/CAIPs/caip-2) chain identifier scoping this permission to a specific chain. If absent, the permission applies to the client's connected or target chain. Because token addresses are chain-specific, declarations involving token addresses SHOULD set `chainId`.
+- `chainId` (string, REQUIRED): a [CAIP-2](https://chainagnostic.org/CAIPs/caip-2) chain identifier scoping this permission to a specific chain. Every permission is chain-specific — a token address, contract target, or native-token allowance is meaningful only against a known chain — so an agent operating on multiple chains declares one entry per chain.
 
 The human-readable explanation of *why* the agent needs a permission is intentionally not part of the entry; it belongs in the agent's `agent-context` record (ENSIP-26).
 
@@ -121,7 +121,10 @@ Rules are optional constraints attached to a permission entry. All rules on an e
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `timestamp` | number | Unix timestamp, in seconds, after which the permission is no longer valid. |
+| `duration` | number | Validity window in seconds, measured from the moment the user grants the permission. MUST be a positive integer. |
+| `timestamp` | number | Absolute Unix timestamp, in seconds, after which the permission is no longer valid regardless of grant time. |
+
+At least one of `duration` or `timestamp` MUST be present; `duration` is RECOMMENDED. When both are present, the effective expiry is the **earlier** of `grantTime + duration` and `timestamp`. At grant time the client computes the absolute expiry and passes it to the permission system (e.g. ERC-7715's expiry rule, `wallet_grantPermissions` `expiry`). If `timestamp` is in the past when the declaration is resolved, the client MUST NOT grant the entry and, if it is marked `required`, SHOULD surface this to the user.
 
 #### `rate-limit`
 
@@ -142,6 +145,14 @@ minute, hour, day, week, month, year, forever
 
 A `type` (for permissions) or a rule `type` beginning with `x-` is a custom extension. A client that does not recognize an `x-` type MUST ignore that entry or rule. If an ignored entry is marked `"required": true`, the client SHOULD surface to the user that the agent declares a required permission the client cannot interpret, rather than silently proceeding.
 
+### Grantee
+
+The **grantee** of a permission entry — the account that receives the grant — is the address obtained by resolving the agent's ENS name for the entry's chain via [ENSIP-9](https://docs.ens.domains/ensip/9) `addr(node, coinType)`. The coinType is derived from the integer chain reference of the entry's `chainId` (e.g. `8453` from `eip155:8453`): for Ethereum mainnet it is `60` (SLIP-44 ETH); for every other chain it is `0x80000000 | chainId` per [ENSIP-11](https://docs.ens.domains/ensip/11). This ENSIP defines no grantee field of its own.
+
+- **Bound at grant time.** The client resolves the address once, presents it to the user, and grants to that address.
+- **No re-resolution per use.** Clients MUST NOT re-resolve the name to re-target an existing grant; a record change affects only future grants.
+- **Fail closed.** If resolution yields no address for the entry's chain, the entry MUST NOT be granted; if it is marked `required`, the client SHOULD surface this to the user.
+
 ### Resolution
 
 A client consuming an agent's permission declaration:
@@ -150,9 +161,10 @@ A client consuming an agent's permission declaration:
 2. If the value is inline JSON, parses it; if it is a URI, fetches the resource and parses it.
 3. Validates `version`. If the version is unrecognized, the client SHOULD NOT attempt to grant any permission.
 4. Drops permission entries and rules whose non-`x-` `type` is unknown, applying the extension handling above.
-5. Hands the resulting canonical permission set to the wallet, which translates each entry into its own permission request (e.g. ERC-7715 `wallet_requestExecutionPermissions`, `wallet_grantPermissions`...) and presents it to the user for approval.
+5. For each surviving entry, determines the grantee per the *Grantee* section.
+6. Hands the resulting permission set, with each entry's resolved grantee, to the wallet, which translates each entry into its own permission request (e.g. ERC-7715 `wallet_requestExecutionPermissions`, `wallet_grantPermissions`...) and presents it to the user for approval.
 
-This ENSIP standardizes steps 1–4 (reading and interpreting the declaration). Step 5 — the translation and the grant — is intentionally left to wallets and clients.
+This ENSIP standardizes steps 1–5. Step 6 — the translation and the grant — is intentionally left to wallets and clients.
 
 ## Rationale
 
@@ -163,6 +175,10 @@ This ENSIP standardizes steps 1–4 (reading and interpreting the declaration). 
 **Why declaration only?** Standardizing the grant flow or the per-system translation would make the proposal much larger and slower to converge, and would duplicate work the permission systems already do. The declaration is the missing, system-independent piece; the grant is already well served per wallet.
 
 **Why does `required` not grant anything?** The record is published by the agent and is unsigned from the user's perspective. Treating it as authority would let an agent escalate by editing its own record. `required` is therefore only a hint to help the wallet build a sensible request and to inform the user.
+
+**Why no grantee field?** ENSIP-26 already establishes the ENS name as the agent's single, multichain identity, and ENSIP-9/ENSIP-11 already standardize how that identity resolves to an address per chain. Declaring a grantee inside the permission document would create a second binding that could disagree with the name's address records — redundant surface that a compromised record could exploit. Deriving the grantee from standard multichain resolution keeps the name as the single root of identity, and lets an agent expose a session-key or stealth-address grantee through an offchain resolver (CCIP-Read) without any change to this record.
+
+**Why duration-based, with an optional absolute timestamp?** The declaration is a long-lived published document, while permission systems take absolute expiries constructed at grant time. A relative `duration` lets the wallet derive a fresh expiry at each grant without the agent re-publishing as time passes, which is why it is the default. An absolute `timestamp` covers what `duration` cannot: a fixed calendar deadline shared by every grant (e.g. a time-boxed campaign or key rotation). When both are present the earlier applies, so neither can widen the other.
 
 ## Backwards Compatibility
 
@@ -185,7 +201,7 @@ Example declaration (inline) for an agent that pays for API usage in USDC on Bas
         "period": "day"
       },
       "rules": [
-        { "type": "expiry", "data": { "timestamp": 1780272000 } },
+        { "type": "expiry", "data": { "duration": 2592000 } },
         { "type": "rate-limit", "data": { "count": 100, "period": "day" } }
       ],
       "chainId": "eip155:8453"
@@ -213,9 +229,10 @@ Example declaration (inline) for an agent that pays for API usage in USDC on Bas
 
 1. **The declaration is not authority.** `agent-permissions` is published by the agent and conveys no grant by itself. A malicious or compromised record can only cause the agent to *request* more than it should, which remains visible to the user at approval time. Wallets MUST require explicit user approval for every grant and MUST NOT auto-grant based on `required`.
 2. **Referenced documents add trust surface.** When the record value is a URI, the fetched document is only as trustworthy as the host. Agents SHOULD prefer content-addressed `ipfs://` references, and clients SHOULD apply the same scrutiny they apply to other off-chain ENS data.
-3. **Chain mismatch.** A permission's `chainId` (or its absence) may not match the chain the user is transacting on; clients MUST surface any mismatch rather than silently retargeting a token address to the wrong chain.
+3. **Chain mismatch.** A permission's `chainId` may not match the chain the user is transacting on; clients MUST surface any mismatch rather than silently retargeting a token address to the wrong chain.
 4. **Over-broad requests.** Entries such as `contract-call` with an empty `functions` array, or large allowances with `period: forever`, request broad authority. Wallets SHOULD highlight broad or unbounded requests and SHOULD allow the user to narrow `data` values before granting.
 5. **Unknown required permissions.** If a `required` entry uses an unrecognized type, clients SHOULD inform the user rather than proceed as though the agent's needs were fully met.
+6. **Record updates do not move existing grants.** The grantee is resolved from the agent's address records, so a compromised record can redirect *future* grants. Grants bind to the resolved address at grant time and MUST NOT be re-resolved, so existing authority cannot be silently transferred. Clients SHOULD surface the resolved grantee at approval time, and MUST resolve it via ENSIP-9/ENSIP-11 for the entry's chain rather than substituting the mainnet address.
 
 ## Copyright
 
