@@ -1,7 +1,7 @@
 ---
 title: Agent Permission Declarations
 description: A text record by which an AI agent declares the permissions a user should grant for it to act on their behalf, independent of any specific permission system
-contributors: justghadi.eth, leofranklin.eth
+contributors: justghadi.eth (@Ghadi8), leofranklin.eth (@LeoFranklin015)
 ensip:
   created: '2026-06-04'
   status: draft
@@ -41,7 +41,7 @@ The value is **either**:
 - an inline JSON object (the document defined below), **or**
 - a URI referencing the JSON document, using the `https://` or `ipfs://` scheme.
 
-A client distinguishes the two by inspecting the first non-whitespace character: `{` indicates an inline JSON document; any other leading character MUST be treated as a URI to be fetched and then parsed. This mirrors the inline-or-referenced pattern used by `agent-context` in [ENSIP-26](https://docs.ens.domains/ensip/26).
+A client distinguishes the two by inspecting the first non-whitespace character: `{` indicates an inline JSON document; any other leading character MUST be treated as a URI to be fetched and then parsed. A client MUST support the `https://` and `ipfs://` schemes; it MUST ignore a value whose scheme is neither (and, if such a value is the only declaration, treat the agent as having declared no interpretable permissions). The inline-or-referenced form lets small declarations live entirely in the record while larger or content-addressed documents are referenced; it composes with the agent's other identity records under [ENSIP-26](https://docs.ens.domains/ensip/26) (`agent-context`, `agent-endpoint`) without depending on their format.
 
 ### Document structure
 
@@ -57,7 +57,9 @@ The JSON document has the following top-level shape:
 - `version` (string, REQUIRED): the schema version. This ENSIP defines `"1"`.
 - `permissions` (array, REQUIRED): zero or more permission entries.
 
-The declaration describes a single, agent-wide permission set. It is not parameterized per protocol or endpoint.
+The declaration describes a single, agent-wide permission set. It is not parameterized per protocol or endpoint. Each entry is independent; a client MUST NOT silently merge two entries that share the same `type` and `chainId` into one request, and SHOULD present each declared entry to the user on its own.
+
+Numeric limits that can exceed `2^53` — token and native-token allowances — are encoded as decimal **strings** so they survive JSON parsing without precision loss. Counters and durations that are safely within range (`rate-limit` `count`, `expiry` `duration`/`timestamp`) are JSON **numbers**.
 
 ### Permission entry
 
@@ -77,7 +79,7 @@ Each entry in `permissions` has the following envelope:
 - `required` (boolean, REQUIRED): `true` if the agent cannot operate without this permission; `false` if it is optional and merely enhances capability. This is a **UX hint only**: it MUST NOT cause any permission to be granted automatically. The user always approves the actual grant.
 - `data` (object, REQUIRED): the type-specific request. Values in `data` are the concrete limits the agent is requesting, not suggestions; the wallet MAY allow the user to adjust them at grant time.
 - `rules` (array, OPTIONAL): zero or more constraints that further restrict the permission. Multiple rules are combined with logical AND.
-- `chainId` (string, REQUIRED): a [CAIP-2](https://chainagnostic.org/CAIPs/caip-2) chain identifier scoping this permission to a specific chain. Every permission is chain-specific — a token address, contract target, or native-token allowance is meaningful only against a known chain — so an agent operating on multiple chains declares one entry per chain.
+- `chainId` (string, REQUIRED): a [CAIP-2](https://chainagnostic.org/CAIPs/caip-2) chain identifier scoping this permission to a specific chain. Every permission is chain-specific — a token address, contract target, or native-token allowance is meaningful only against a known chain — so an agent operating on multiple chains declares one entry per chain. In version `"1"`, `chainId` MUST use the `eip155` namespace (e.g. `eip155:8453`); the integer chain reference is the part following `eip155:`. The canonical permission types and the grantee derivation below are defined only for EVM chains, so non-`eip155` namespaces are reserved for a future version, and a client MUST drop any entry whose `chainId` is not `eip155` (applying the unknown-required handling in *Extensions* if it is marked `required`).
 
 The human-readable explanation of *why* the agent needs a permission is intentionally not part of the entry; it belongs in the agent's `agent-context` record (ENSIP-26).
 
@@ -147,7 +149,7 @@ A `type` (for permissions) or a rule `type` beginning with `x-` is a custom exte
 
 ### Grantee
 
-The **grantee** of a permission entry — the account that receives the grant — is the address obtained by resolving the agent's ENS name for the entry's chain via [ENSIP-9](https://docs.ens.domains/ensip/9) `addr(node, coinType)`. The coinType is derived from the integer chain reference of the entry's `chainId` (e.g. `8453` from `eip155:8453`): for Ethereum mainnet it is `60` (SLIP-44 ETH); for every other chain it is `0x80000000 | chainId` per [ENSIP-11](https://docs.ens.domains/ensip/11). This ENSIP defines no grantee field of its own.
+The **grantee** of a permission entry — the account that receives the grant — is the address obtained by resolving the agent's ENS name for the entry's chain via [ENSIP-9](https://docs.ens.domains/ensip/9) `addr(node, coinType)`. The coinType is derived from the integer chain reference of the entry's `chainId` — the part following `eip155:` (e.g. `8453` from `eip155:8453`): for Ethereum mainnet it is `60` (SLIP-44 ETH); for every other chain it is `0x80000000 | chainId` per [ENSIP-11](https://docs.ens.domains/ensip/11). This ENSIP defines no grantee field of its own.
 
 - **Bound at grant time.** The client resolves the address once, presents it to the user, and grants to that address.
 - **No re-resolution per use.** Clients MUST NOT re-resolve the name to re-target an existing grant; a record change affects only future grants.
@@ -182,11 +184,11 @@ This ENSIP standardizes steps 1–5. Step 6 — the translation and the grant �
 
 ## Backwards Compatibility
 
-This ENSIP introduces a new, optional text record and does not change the meaning of any existing record. Agents that do not publish `agent-permissions` are unaffected, and clients that do not understand it simply ignore it. It composes with ENSIP-26 (`agent-context`, `agent-endpoint`) and ENSIP-25 (`agent-registration`) on the same name.
+This ENSIP introduces a new, optional text record and does not change the meaning of any existing record. Agents that do not publish `agent-permissions` are unaffected, and clients that do not understand it simply ignore it. It composes with ENSIP-26 (`agent-context`, `agent-endpoint[<protocol>]`) and ENSIP-25 (`agent-registration[<registry>][<agentId>]`) on the same name.
 
 ## Reference Implementation
 
-Example declaration (inline) for an agent that pays for API usage in USDC on Base and may settle small amounts of native ETH:
+Example declaration (inline) for an agent that pays for API usage in USDC on Base, may settle small amounts of native ETH, and is optionally allowed to wrap/unwrap ETH via WETH on mainnet within a bounded budget:
 
 ```json
 {
@@ -216,9 +218,13 @@ Example declaration (inline) for an agent that pays for API usage in USDC on Bas
       "type": "contract-call",
       "required": false,
       "data": {
-        "target": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "functions": ["transfer(address,uint256)"]
+        "target": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+        "functions": ["deposit()", "withdraw(uint256)"]
       },
+      "rules": [
+        { "type": "expiry", "data": { "duration": 2592000 } },
+        { "type": "rate-limit", "data": { "count": 10, "period": "day" } }
+      ],
       "chainId": "eip155:1"
     }
   ]
@@ -230,7 +236,7 @@ Example declaration (inline) for an agent that pays for API usage in USDC on Bas
 1. **The declaration is not authority.** `agent-permissions` is published by the agent and conveys no grant by itself. A malicious or compromised record can only cause the agent to *request* more than it should, which remains visible to the user at approval time. Wallets MUST require explicit user approval for every grant and MUST NOT auto-grant based on `required`.
 2. **Referenced documents add trust surface.** When the record value is a URI, the fetched document is only as trustworthy as the host. Agents SHOULD prefer content-addressed `ipfs://` references, and clients SHOULD apply the same scrutiny they apply to other off-chain ENS data.
 3. **Chain mismatch.** A permission's `chainId` may not match the chain the user is transacting on; clients MUST surface any mismatch rather than silently retargeting a token address to the wrong chain.
-4. **Over-broad requests.** Entries such as `contract-call` with an empty `functions` array, or large allowances with `period: forever`, request broad authority. Wallets SHOULD highlight broad or unbounded requests and SHOULD allow the user to narrow `data` values before granting.
+4. **Over-broad requests.** Entries such as `contract-call` with an empty `functions` array, or large allowances with `period: forever`, request broad authority. Wallets SHOULD highlight broad or unbounded requests and SHOULD allow the user to narrow `data` values before granting. Note that `contract-call` carries no value limit of its own: a `contract-call` granting a value-moving function on a token (e.g. `transfer`/`approve` on an ERC-20) confers transfer authority that the `native-token-spend` / `erc20-token-spend` allowances would otherwise bound. Wallets SHOULD treat such grants as value-moving — surfacing them with at least the scrutiny of a spend permission and encouraging an `expiry` and `rate-limit` — rather than as a generic call scope.
 5. **Unknown required permissions.** If a `required` entry uses an unrecognized type, clients SHOULD inform the user rather than proceed as though the agent's needs were fully met.
 6. **Record updates do not move existing grants.** The grantee is resolved from the agent's address records, so a compromised record can redirect *future* grants. Grants bind to the resolved address at grant time and MUST NOT be re-resolved, so existing authority cannot be silently transferred. Clients SHOULD surface the resolved grantee at approval time, and MUST resolve it via ENSIP-9/ENSIP-11 for the entry's chain rather than substituting the mainnet address.
 
